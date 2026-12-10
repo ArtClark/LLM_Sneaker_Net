@@ -14,7 +14,7 @@ A zero-dependency, clipboard-based PowerShell (`powershell.exe` / `pwsh`) bridge
 1. Start a new chat with your preferred LLM (ChatGPT, Claude, Gemini, Grok, etc.).
 2. Paste the raw link to this README into your prompt:
    `https://raw.githubusercontent.com/ArtClark/LLM_Sneaker_Net/main/README.md`
-3. When the LLM replies with a code block, **always use the code block's Copy button** (do not highlight and drag-select text, which can mangle `$` variables and `|` pipes).
+3. When the LLM replies with a code block, **always use the code block's Copy button** (do not highlight and drag-select text, which can mangle `$` variables and `|` pipes). Note: ensure LLM chat has finished its' response before copying.
 4. Open an **Administrator PowerShell** (Windows/WinPE) or **root/sudo `pwsh`** (Linux) window on the target machine, paste the script, and press **Enter**.
 5. Once `[ClipMCP] Listening...` appears, tell the LLM what you want to inspect, diagnose, or repair.
 6. For every subsequent turn: click **Copy** on the LLM's command block -> wait for the terminal bell -> paste into the chat window.
