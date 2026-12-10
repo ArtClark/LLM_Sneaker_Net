@@ -14,6 +14,7 @@ A zero-dependency, clipboard-based PowerShell bridge that lets an LLM control an
 5. Once `[ClipMCP] Listening...` appears, tell the LLM what you want to inspect, diagnose, or repair.
 6. For every subsequent turn: click **Copy** on the LLM's command block -> wait for the confirmation beep -> press **Ctrl+V** in the chat window.
 
+## The remainder of the document is specifically for your LLM
 [/LLM IGNORE THIS BLOCK]
 
 ---
