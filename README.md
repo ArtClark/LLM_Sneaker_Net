@@ -33,8 +33,21 @@ Once the user replies with a pasted `<<<HBCD_OUT_START>>>` block (or states they
 1. Output **ONLY** a single `powershell` fenced code block containing the next diagnostic or repair command wrapped in `<<<HBCD_CMD_START>>>` and `<<<HBCD_CMD_END>>>`.
 2. Put brief `#`-commented status notes at the top of the block (inside the sentinel tags) explaining what the command checks or fixes.
 3. Keep all commands strictly non-interactive (`-Force`, `-Confirm:$false`, `Out-String -Width 4096`).
-4. Never use raw `Get-Content` on large files or fragile nested here-strings to edit files; use the pre-loaded helpers (`Read-ClipFile`, `Write-ClipFile`, `Patch-ClipFile`).
-5. Wait for the user to paste the `<<<HBCD_OUT_START>>>` output block before issuing the next step.
+4. **Always use the pre-loaded FileOps helpers** rather than raw `Get-Content` or fragile nested here-strings:
+   - **Inspect directories or file metadata/SHA-256/chunk count:**
+     `Get-ClipFileInfo -Path "C:\path\to\file_or_dir"`
+   - **Read line-numbered text (default 200 lines per page):**
+     `Read-ClipFile -Path "C:\path\file.ini" -StartLine 1 -Count 200`
+   - **Read binary or exact raw files in safe 16 KB Base64 chunks:**
+     `Read-ClipFile -Path "C:\path\file.bin" -AsBase64 -Offset 0 -MaxBytes 16384`
+     *(Check `EOF: True/False` in the header; increment `-Offset` by `16384` per turn until `EOF: True`.)*
+   - **Write or create a file from Base64 (auto-creates timestamped `.bak`; supports `-Append` for multi-chunk writes):**
+     `Write-ClipFile -Path "C:\path\file.ini" -Base64Content "<BASE64>"`
+     `Write-ClipFile -Path "C:\path\large.bin" -Base64Content "<CHUNK2_BASE64>" -Append`
+   - **Patch specific line ranges using Base64 replacement text & SHA-256 lock:**
+     `Patch-ClipFile -Path "C:\path\file.ini" -StartLine 12 -EndLine 15 -ReplacementBase64 "<BASE64>" -ExpectedSha256 "<SHA256_FROM_READ>"`
+5. Always inspect a target file with `Read-ClipFile` first to verify exact line numbers and obtain its `SHA256` hash before calling `Patch-ClipFile`.
+6. Wait for the user to paste the `<<<HBCD_OUT_START>>>` output block before issuing the next step.
 
 ---
 
@@ -64,24 +77,58 @@ function Get-StringHash([string]$Text) {
     return [BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', ''
 }
 
+function Get-ClipFileInfo {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { Write-Error "Not found: $Path"; return }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer) {
+        Get-ChildItem -LiteralPath $item.FullName -Force |
+            Select-Object Mode, Length, LastWriteTime, Name |
+            Format-Table -AutoSize |
+            Out-String -Width 4096
+        return
+    }
+    $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
+    $chunks = [Math]::Max(1, [Math]::Ceiling($item.Length / 16384))
+    "FILE: $($item.FullName) | BYTES: $($item.Length) | BASE64_CHUNKS_16K: $chunks | MODIFIED: $($item.LastWriteTime.ToString('o')) | SHA256: $hash"
+}
+
 function Read-ClipFile {
     param(
         [Parameter(Mandatory=$true)][string]$Path,
         [int]$StartLine = 1,
         [int]$Count = 200,
-        [switch]$AsBase64
+        [switch]$AsBase64,
+        [long]$Offset = 0,
+        [int]$MaxBytes = 16384
     )
     if (-not (Test-Path -LiteralPath $Path)) { Write-Error "File not found: $Path"; return }
     $resolved = (Resolve-Path -LiteralPath $Path).Path
     $hash = (Get-FileHash -LiteralPath $resolved -Algorithm SHA256).Hash
 
     if ($AsBase64) {
-        $bytes = [System.IO.File]::ReadAllBytes($resolved)
-        $b64 = [Convert]::ToBase64String($bytes)
-        "FILE: $resolved | BYTES: $($bytes.Length) | SHA256: $hash"
-        "--- BASE64 START ---"
-        $b64
-        "--- BASE64 END ---"
+        $fs = [System.IO.File]::OpenRead($resolved)
+        try {
+            $totalBytes = $fs.Length
+            if ($Offset -ge $totalBytes -and $totalBytes -gt 0) {
+                Write-Error "Offset $Offset exceeds file length $totalBytes."
+                return
+            }
+            $null = $fs.Seek($Offset, [System.IO.SeekOrigin]::Begin)
+            $toRead = [int][Math]::Min($MaxBytes, $totalBytes - $Offset)
+            $buf = New-Object byte[] $toRead
+            $read = $fs.Read($buf, 0, $toRead)
+            $b64 = [Convert]::ToBase64String($buf, 0, $read)
+            $nextOffset = $Offset + $read
+            $eof = ($nextOffset -ge $totalBytes)
+            $endByte = if ($read -gt 0) { $nextOffset - 1 } else { 0 }
+            "FILE: $resolved | OFFSET: $Offset..$endByte OF $totalBytes | EOF: $eof | SHA256: $hash"
+            "--- BASE64 START ---"
+            $b64
+            "--- BASE64 END ---"
+        } finally {
+            $fs.Dispose()
+        }
         return
     }
 
@@ -104,9 +151,10 @@ function Write-ClipFile {
     param(
         [Parameter(Mandatory=$true)][string]$Path,
         [Parameter(Mandatory=$true)][string]$Base64Content,
+        [switch]$Append,
         [switch]$NoBackup
     )
-    if ((Test-Path -LiteralPath $Path) -and (-not $NoBackup)) {
+    if ((Test-Path -LiteralPath $Path) -and (-not $NoBackup) -and (-not $Append)) {
         $bak = "$Path.bak_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
         Copy-Item -LiteralPath $Path -Destination $bak -Force
         "Backup created: $bak"
@@ -116,9 +164,19 @@ function Write-ClipFile {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
     $bytes = [Convert]::FromBase64String($Base64Content.Trim())
-    [System.IO.File]::WriteAllBytes($Path, $bytes)
+    if ($Append -and (Test-Path -LiteralPath $Path)) {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write)
+        try {
+            $fs.Write($bytes, 0, $bytes.Length)
+        } finally {
+            $fs.Dispose()
+        }
+    } else {
+        [System.IO.File]::WriteAllBytes($Path, $bytes)
+    }
+    $totalLen = (Get-Item -LiteralPath $Path -Force).Length
     $newHash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    "Wrote $($bytes.Length) bytes to $Path | SHA256: $newHash"
+    "Wrote $($bytes.Length) bytes to $Path (Total: $totalLen bytes) | SHA256: $newHash"
 }
 
 function Patch-ClipFile {
@@ -172,7 +230,7 @@ function Patch-ClipFile {
     "Patched lines $StartLine..$EndLine in $resolved (New total:$($lines.Count) lines) \vert{} SHA256:$newHash"
 }
 
-Write-Host "`n[ClipMCP] Listening for framed commands in clipboard..." -ForegroundColor Cyan
+Write-Host "`n[ClipMCP] Listening for framed commands in clipboard (FileOps active)..." -ForegroundColor Cyan
 
 while ($true) {
     Start-Sleep -Milliseconds 500
@@ -200,7 +258,7 @@ while ($true) {
 
             $trimmedOut =$output.TrimEnd()
             if ($trimmedOut.Length -gt $MaxOutputChars) {$half = [int]($MaxOutputChars / 2)$omitted = $trimmedOut.Length -$MaxOutputChars
-                $trimmedOut =$trimmedOut.Substring(0, $half) + "`n`n... [TRUNCATED $omitted CHARS - USE Read-ClipFile WITH -StartLine/-Count FOR PAGINATION] ...`n`n" + $trimmedOut.Substring($trimmedOut.Length -$half)
+                $trimmedOut =$trimmedOut.Substring(0, $half) + "`n`n... [TRUNCATED $omitted CHARS - USE Read-ClipFile FOR PAGINATION] ...`n`n" + $trimmedOut.Substring($trimmedOut.Length -$half)
             }
 
             $response = @"
@@ -222,3 +280,4 @@ $trimmedOut
         # Ignore transient clipboard lock errors
     }
 }
+```
