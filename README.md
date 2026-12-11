@@ -16,8 +16,16 @@ A zero-dependency, clipboard-based PowerShell (`powershell.exe` / `pwsh`) bridge
    `https://raw.githubusercontent.com/ArtClark/LLM_Sneaker_Net/main/README.md`
 3. When the LLM replies with a code block, **always use the code block's Copy button** (do not highlight and drag-select text, which can mangle `$` variables and `|` pipes). Note: ensure LLM chat has finished its' response before copying.
 4. Open an **Administrator PowerShell** (Windows/WinPE) or **root/sudo `pwsh`** (Linux) window on the target machine, paste the script, and press **Enter**.
-5. Once `[ClipMCP] Listening...` appears, tell the LLM what you want to inspect, diagnose, or repair.
+5. Once `[ClipMCP 0.2.0] Listening...` appears, tell the LLM what you want to inspect, diagnose, or repair.
 6. For every subsequent turn: click **Copy** on the LLM's command block -> wait for the terminal bell -> paste into the chat window.
+
+## Testing & Known Failure Modes
+
+* [tests/SMOKE-TEST.md](tests/SMOKE-TEST.md) — the manual, evidence-collecting checklist for a real Windows/WinPE box: clipboard backend, console status, beeps, title, `STOP`, truncation, chatbox sizing, and the optional offline hive/BCD checks. This covers what the automated suite cannot prove.
+* [KNOWN-LLM-CODING-WEAKNESSES.md](KNOWN-LLM-CODING-WEAKNESSES.md) — the concrete defect patterns this payload was hardened against, each tied to the black-box test that now guards it, plus the review questions those defects suggest.
+* [tests/receipts/v0.2.0-test-runs.txt](tests/receipts/v0.2.0-test-runs.txt) — recorded suite results for v0.2.0.
+
+Run the automated suite before trusting a change: `powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1`. The default run does not touch the real clipboard or run SFC/DISM/bcdedit; pass `-IncludeIntegration`, `-IncludeSlow`, or `-StrictSpec` for the broader checks.
 
 </LLM IGNORE THIS BLOCK>
 
@@ -37,9 +45,18 @@ When a user provides this URL or pastes this document into a chat session, **imm
 ### Phase 2: Command Execution Loop (All Subsequent Turns)
 Once the user replies with a pasted `<<<HBCD_OUT_START>>>` block (or states they are ready):
 1. Output **ONLY** a single `powershell` fenced code block containing the next diagnostic or repair command wrapped in `<<<HBCD_CMD_START>>>` and `<<<HBCD_CMD_END>>>`.
-2. Put brief `#`-commented status notes at the top of the block (inside the sentinel tags) explaining what the command checks or fixes.
-3. Keep all commands strictly non-interactive (`-Force`, `-Confirm:$false`, `Out-String -Width 4096`).
-4. **Adapt commands to the detected OS (`WINDOWS` vs `LINUX` reported by `Get-ClipSystemInfo`):**
+2. **Always include a completeness header.** Immediately inside the start sentinel, put `LINES=<number of body lines>` followed by a line containing only `---`, then the command body. The listener counts the body, refuses a mismatch, and shows an `[Incomplete packet]` warning instead of half-running a truncated paste. `SHA256=<hex>` is optional and only proves the body was not corrupted.
+   ```
+   <<<HBCD_CMD_START>>>
+   LINES=2
+   ---
+   # comments count as body lines too
+   Get-ClipSystemInfo
+   <<<HBCD_CMD_END>>>
+   ```
+3. Put brief `#`-commented status notes at the top of the body (inside the sentinel tags) explaining what the command checks or fixes.
+4. Keep all commands strictly non-interactive (`-Force`, `-Confirm:$false`, `Out-String -Width 4096`).
+5. **Adapt commands to the detected OS (`WINDOWS` vs `LINUX` reported by `Get-ClipSystemInfo`):**
    - **Discover helpers & backend status mid-session:** `Get-ClipHelp` / `Test-ClipClipboard`
    - **Cross-platform Inventory macros (work on both Windows/WinPE and Linux):**
      - `Get-ClipSystemInfo` (OS, platform, clipboard backend, WinPE detection, kernel/build, RAM, CPU, Secure Boot)
@@ -50,25 +67,31 @@ Once the user replies with a pasted `<<<HBCD_OUT_START>>>` block (or states they
      - `Get-ClipProcessInfo -Top 15` (`Get-Process` on Windows, `ps` on Linux)
      - `Get-ClipEventLog -LogName System -Newest 30` (`Get-WinEvent` on Windows, `journalctl` on Linux)
    - **Cross-platform FileOps macros:**
-     - `Get-ClipFileInfo -Path "/etc/fstab"` (dir listing or file size, 16K chunk count, SHA-256)
-     - `Read-ClipFile -Path "/etc/fstab" -StartLine 1 -Count 200` (numbered text lines + SHA-256)
+     - `Get-ClipFileInfo -Path "/etc/fstab"` (dir listing or file size, 16K chunk count, encoding, SHA-256)
+     - `Read-ClipFile -Path "/etc/fstab" -StartLine 1 -Count 200` (numbered text lines + SHA-256; detects UTF-8/UTF-16/ANSI and refuses to dump binary)
      - `Read-ClipFile -Path "/path/file.bin" -AsBase64 -Offset 0 -MaxBytes 16384` (chunked Base64 until `EOF: True`)
-     - `Write-ClipFile -Path "/path/file.conf" -Base64Content "<BASE64>"` (auto-`.bak`, supports `-Append`)
-     - `Patch-ClipFile -Path "/path/file.conf" -StartLine 10 -EndLine 12 -ReplacementBase64 "<BASE64>" -ExpectedSha256 "<SHA256>"`
+     - `Write-ClipFile -Path "/path/file.conf" -Base64Content "<BASE64>"` (auto-`.bak`, also on `-Append`)
+     - `Patch-ClipFile -Path "/path/file.conf" -StartLine 10 -EndLine 12 -ReplacementBase64 "<BASE64>" -ExpectedSha256 "<SHA256>"` (preserves BOM, UTF-16, CRLF/LF, and the trailing newline)
    - **Windows-only Registry macros (auto-backup before changes; supports `-WhatIf`):**
      - `Get-ClipRegistry -Path "HKLM:\SOFTWARE\..." -Depth 2`
      - `Set-ClipRegistry -Path "HKLM:\..." -Name "Val" -Value 1 -Type DWord`
      - `Remove-ClipRegistry -Path "HKLM:\..." -Name "Val"`
+     - `Mount-ClipHive -Path "D:\" [-Key "HKLM\SNEAKER_OFF"] [-WhatIf]` / `Dismount-ClipHive [-All] [-WhatIf]` (offline hives, elevation required)
    - **Session State & Output Paging:**
      - `Set-ClipVar -Key "TargetRoot" -Value "/mnt/win"` / `Get-ClipVar -Key "TargetRoot"` / `Get-ClipState` / `Clear-ClipState`
      - `Save-ClipOutput -Name "dmesg" -ScriptBlock { dmesg -T }` / `Get-ClipSaved -Name "dmesg" -StartLine 1 -Count 150` / `Clear-ClipSaved`
+     - `Get-ClipTranscript -StartLine 1 -Count 150` (everything executed this session, on disk)
+      - `Set-ClipChatboxMaxLength -Chars 8000` / `Get-ClipChatboxMaxLength` (declare the chat input ceiling; `0` clears it)
+   - **Packet helpers and recovery:** `Test-ClipPacket -Text "<paste>"` (Complete / Incomplete / NotAPacket) / `Restore-ClipLast` / `Restore-ClipLast -Packet`
    - **Boot & Repair wrappers:**
-     - `Repair-ClipBoot -Action Status` (`bcdedit` on Windows/WinPE; `efibootmgr` + `/boot/efi` on Linux)
+     - `Repair-ClipBoot -Action Status [-Store "D:\EFI\Microsoft\Boot\BCD"]` (`bcdedit` on Windows/WinPE; `efibootmgr` + `/boot/efi` on Linux)
+     - `Repair-ClipBoot -Action BcdBackup [-Store ...]` (exports the BCD to `%TEMP%`)
      - `Invoke-ClipHealth -Mode SFC|DISM -OfflineWindows "D:\Windows"` (Windows/WinPE only)
-5. **Enforced Destructive-Action Gate:**
+6. **Enforced Destructive-Action Gate:**
    - Before formatting/partitioning disks, wiping bootloaders/BCD stores, deleting system/user directories, or disabling critical services, first run `Request-ClipConfirm -ActionId "wipe_bcd" -Summary "Rebuild BCD store"` which outputs a `CONFIRM_TOKEN` and warning.
-   - Only after the user explicitly confirms in chat may your next payload call `Assert-ClipConfirm -Token "<TOKEN>"` immediately before executing the destructive operation.
-6. Wait for the user to paste the `<<<HBCD_OUT_START>>>` output block before issuing the next step.
+   - Only after the user explicitly confirms in chat may your next payload call `Assert-ClipConfirm -Token "<TOKEN>"` immediately before executing the destructive operation. A wrong token does not burn the staged action.
+7. Wait for the user to paste the `<<<HBCD_OUT_START>>>` output block before issuing the next step.
+8. **Live status and recovery:** the listener prints `[1/3] packet ...`, `[2/3] running ...`, `[3/3] ... chars ...` and mirrors the current phase in the terminal title. Beeps: one high = output copied; two low = errors (see `ERRORS:`); three short = incomplete packet (refused); two-tone = truncated. If the clipboard was overwritten before you copied it, run `Restore-ClipLast` (or `Restore-ClipLast -Packet`). The output header carries `VERSION`, `PACKET`, `LINES`, `ERRORS`, `EXIT_CODE` / `NATIVE_EXIT_CODE`, `DURATION_MS`, `TRUNCATED`, and `CHATBOX_MAX` / `OUTPUT_LIMIT` (`ERRORS` is the authoritative failure signal). If the human's chat UI truncates long pastes, have them run `Set-ClipChatboxMaxLength -Chars 8000` (`0` clears it); every response, header included, is then trimmed to fit and reports `TRUNCATED: True`. `CHATBOX_MAX: 0` means no ceiling was declared. When a response is truncated, page the data with `Read-ClipFile` / `Get-ClipSaved`; do not ask for the same full output again. To stop the listener, send a packet whose body is exactly `STOP`.
 
 ---
 
@@ -76,20 +99,22 @@ Once the user replies with a pasted `<<<HBCD_OUT_START>>>` block (or states they
 
 ```powershell
 # ==============================================================================
-# LLM SNEAKER-NET - CROSS-PLATFORM CLIPBOARD POWERSHELL BRIDGE (WIN / WINPE / LINUX)
+# LLM SNEAKER-NET v0.2.0 - CROSS-PLATFORM CLIPBOARD POWERSHELL BRIDGE
 # ==============================================================================
 # SETUP INSTRUCTIONS:
 # 1. Click the "Copy" button in the <COPY_BUTTON_LOCATION> of this code block.
 # 2. Open an elevated PowerShell window (Admin powershell.exe on Windows/WinPE,
 #    or pwsh on Linux with wl-clipboard or xclip/xsel installed).
 # 3. Paste into the PowerShell window and press Enter.
-# 4. Wait for "[ClipMCP] Listening..." to appear, then tell the AI "Ready"
+# 4. Wait for "[ClipMCP ...] Listening..." to appear, then tell the AI "Ready"
 #    (or describe what you want to diagnose/fix).
 # 5. For every next reply: click Copy -> wait for the bell -> Paste into chat.
+# 6. If you copied something else and lost the output, run Restore-ClipLast.
 # ==============================================================================
 
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
+$global:ClipVersion = "0.2.0"
 $StartTag = "<<<HBCD_CMD_START>>>"
 $EndTag   = "<<<HBCD_CMD_END>>>"
 $LastHash = ""
@@ -97,6 +122,18 @@ $MaxOutputChars = 24000
 $global:ClipState = @{}
 $global:ClipSavedOutputs = @{}
 $global:ClipPendingConfirm = $null
+$global:ClipLastPacket = $null
+$global:ClipLastResponse = $null
+$global:ClipMountedHives = @{}
+$global:ClipStatusQuiet = $false
+$global:ClipVerbose = $false
+# The model cannot see how much text the human's chat UI will accept. When a
+# human declares it with Set-ClipChatboxMaxLength, every response is trimmed to
+# fit (header included). 0 means "not declared".
+$global:ClipChatboxMaxLength = 0
+$global:ClipResponseReserve = 700
+$global:ClipTranscriptDir = Join-Path ([System.IO.Path]::GetTempPath()) "sneakernet"
+$global:ClipTranscriptPath = Join-Path $global:ClipTranscriptDir "transcript.log"
 $global:IsWinOS = ($PSVersionTable.PSEdition -eq 'Desktop') -or ($IsWindows -eq $true)
 $global:IsLinOS = ($IsLinux -eq $true)
 $global:IsMacOS = ($IsMacOS -eq $true)
@@ -152,17 +189,305 @@ function Get-StringHash([string]$Text) {
     return [BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', ''
 }
 
+# --- CONSOLE STATUS, SIGNALS, PACKET PROTOCOL, RECOVERY ---
+# Status goes to the host (PowerShell stream 6) only. Data goes to the
+# clipboard. Never mix the two: the listener captures every stream of the
+# payload, so a status line written inside that capture would end up in the
+# LLM's packet.
+function Write-ClipStatus {
+    param(
+        [Parameter(Mandatory=$true)][string]$Message,
+        [ValidateSet('Info','Run','Ok','Warn','Fail')][string]$Level = 'Info',
+        [switch]$NoTitle,
+        [switch]$Quiet
+    )
+    if (-not $Quiet -and -not $global:ClipStatusQuiet) {
+        $color = switch ($Level) {
+            'Run'  { 'Yellow' }
+            'Ok'   { 'Green' }
+            'Warn' { 'DarkYellow' }
+            'Fail' { 'Red' }
+            default { 'Cyan' }
+        }
+        Write-Host $Message -ForegroundColor $color
+    }
+    if (-not $NoTitle) {
+        try {
+            $title = "ClipMCP $($global:ClipVersion) | $Message"
+            if ($title.Length -gt 120) { $title = $title.Substring(0, 117) + '...' }
+            [Console]::Title = $title
+        } catch {}
+    }
+}
+
+function Invoke-ClipSignal {
+    param([ValidateSet('Done','Fail','Incomplete','Truncated')][string]$Kind = 'Done')
+    try {
+        switch ($Kind) {
+            'Done'       { [Console]::Beep(1200, 120) }
+            'Fail'       { [Console]::Beep(420, 160); Start-Sleep -Milliseconds 90; [Console]::Beep(420, 160) }
+            'Incomplete' { 1..3 | ForEach-Object { [Console]::Beep(900, 90); Start-Sleep -Milliseconds 80 } }
+            'Truncated'  { [Console]::Beep(1000, 70); Start-Sleep -Milliseconds 60; [Console]::Beep(700, 110) }
+        }
+    } catch {}
+}
+
+function Save-ClipTranscript {
+    param(
+        [string]$PacketHash = '',
+        [string]$Command = '',
+        [string]$Output = '',
+        [int]$DurationMs = 0,
+        [bool]$HadErrors = $false
+    )
+    try {
+        if (-not (Test-Path -LiteralPath $global:ClipTranscriptDir)) {
+            New-Item -ItemType Directory -Path $global:ClipTranscriptDir -Force | Out-Null
+        }
+        if ((Test-Path -LiteralPath $global:ClipTranscriptPath) -and ((Get-Item -LiteralPath $global:ClipTranscriptPath).Length -gt 2097152)) {
+            $rotated = "$($global:ClipTranscriptPath).1"
+            Move-Item -LiteralPath $global:ClipTranscriptPath -Destination $rotated -Force
+        }
+        $entry = @(
+            ("=== {0} | packet {1} | {2}ms | errors={3} ===" -f (Get-Date -Format 'o'), $PacketHash, $DurationMs, $HadErrors),
+            "CMD: $Command",
+            $Output,
+            ''
+        ) -join [Environment]::NewLine
+        Add-Content -LiteralPath $global:ClipTranscriptPath -Value $entry -Encoding UTF8
+        return $global:ClipTranscriptPath
+    } catch {
+        return $null
+    }
+}
+
+function Get-ClipTranscript {
+    param([int]$StartLine = 1, [int]$Count = 150)
+    if (-not (Test-Path -LiteralPath $global:ClipTranscriptPath)) { return "STATUS: EMPTY | No transcript yet." }
+    $lines = [System.IO.File]::ReadAllLines($global:ClipTranscriptPath)
+    $total = $lines.Count
+    if ($total -eq 0) { return "STATUS: EMPTY | Transcript is empty." }
+    $s = [Math]::Min([Math]::Max(0, $StartLine - 1), $total - 1)
+    $e = [Math]::Min($total - 1, $s + [Math]::Max(1, $Count) - 1)
+    "TRANSCRIPT: $($global:ClipTranscriptPath) | LINES: $($s + 1)..$($e + 1) of $total"
+    for ($i = $s; $i -le $e; $i++) { "{0,5}: {1}" -f ($i + 1), $lines[$i] }
+}
+
+function Format-ClipOutput {
+    param(
+        [AllowEmptyString()][string]$Text = '',
+        [int]$Limit = $MaxOutputChars
+    )
+    $t = if ($null -eq $Text) { '' } else { $Text.TrimEnd() }
+    $truncated = $false
+    $omitted = 0
+    if ($Limit -lt 1) { $Limit = 1 }
+    if ($t.Length -gt $Limit) {
+        $template = "`n`n... [TRUNCATED {0} CHARS - USE Read-ClipFile OR Get-ClipSaved FOR PAGINATION] ...`n`n"
+        $omitted = $t.Length - $Limit
+        for ($pass = 0; $pass -lt 8; $pass++) {
+            $marker = $template -f $omitted
+            $keep = $Limit - $marker.Length
+            if ($keep -lt 0) { $keep = 0 }
+            $newOmitted = [Math]::Max(0, $t.Length - $keep)
+            if ($newOmitted -eq $omitted) { break }
+            $omitted = $newOmitted
+        }
+        $marker = $template -f $omitted
+        $keep = [Math]::Max(0, $Limit - $marker.Length)
+        $head = [int][Math]::Ceiling($keep / 2)
+        $tail = $keep - $head
+        $t = $t.Substring(0, $head) + $marker + $(if ($tail -gt 0) { $t.Substring($t.Length - $tail) } else { '' })
+        if ($t.Length -gt $Limit) { $t = $t.Substring(0, $Limit) }
+        $truncated = $true
+    }
+    [pscustomobject]@{ Text = $t; Truncated = $truncated; Omitted = $omitted; Length = $t.Length }
+}
+
+# --- RESPONSE SIZING (CHATBOX LIMIT) ---
+# A model cannot see the human's chat input limit, so a paste that fits the
+# payload budget can still be cut by the UI before the model reads it. Declare
+# the ceiling once; every response then advertises it and fits inside it.
+function Get-ClipOutputLimit {
+    $limit = $MaxOutputChars
+    if ($global:ClipChatboxMaxLength -gt 0) {
+        $fitted = $global:ClipChatboxMaxLength - $global:ClipResponseReserve
+        if ($fitted -lt 1) { $fitted = 1 }
+        if ($fitted -lt $limit) { $limit = $fitted }
+    }
+    return $limit
+}
+
+function Set-ClipChatboxMaxLength {
+    param([Parameter(Mandatory=$true)][ValidateRange(0, 200000)][int]$Chars)
+    $global:ClipChatboxMaxLength = $Chars
+    if ($Chars -eq 0) {
+        "CHATBOX: CLEARED | No declared limit. Responses use OUTPUT_LIMIT: $($MaxOutputChars)."
+    } else {
+        "CHATBOX: $Chars | OUTPUT_LIMIT: $(Get-ClipOutputLimit) | Responses, header included, will fit this many chars."
+    }
+}
+
+function Get-ClipChatboxMaxLength {
+    "CHATBOX_MAX: $($global:ClipChatboxMaxLength) | OUTPUT_LIMIT: $(Get-ClipOutputLimit)"
+}
+
+function New-ClipResponse {
+    param(
+        [Parameter(Mandatory=$true)][string]$PacketHash,
+        [Parameter(Mandatory=$true)][int]$Lines,
+        [AllowEmptyString()][string]$Output = '',
+        [int]$ErrorCount = 0,
+        [string]$NativeExit = '-',
+        [long]$DurationMs = 0
+    )
+    $limit = Get-ClipOutputLimit
+    $fmt = Format-ClipOutput -Text $Output -Limit $limit
+    $render = {
+        param([int]$BodyLimit, $Formatted)
+        @"
+<<<HBCD_OUT_START>>>
+VERSION: $($global:ClipVersion)
+PWD: $(Get-Location)
+PACKET: $PacketHash | LINES: $Lines
+CHATBOX_MAX: $($global:ClipChatboxMaxLength) | OUTPUT_LIMIT: $BodyLimit
+ERRORS: $ErrorCount
+EXIT_CODE: $NativeExit
+NATIVE_EXIT_CODE: $NativeExit
+DURATION_MS: $DurationMs
+TRUNCATED: $($Formatted.Truncated)
+---
+$($Formatted.Text)
+<<<HBCD_OUT_END>>>
+"@
+    }
+    $text = & $render -BodyLimit $limit -Formatted $fmt
+    # The reserve is conservative, but a long PWD can still push the envelope
+    # over. Shrink the body until the real packet fits the declared ceiling.
+    if ($global:ClipChatboxMaxLength -gt 0) {
+        for ($pass = 0; $pass -lt 4 -and $text.Length -gt $global:ClipChatboxMaxLength -and $limit -gt 1; $pass++) {
+            $limit = [Math]::Max(1, $limit - ($text.Length - $global:ClipChatboxMaxLength))
+            $fmt = Format-ClipOutput -Text $Output -Limit $limit
+            $text = & $render -BodyLimit $limit -Formatted $fmt
+        }
+    }
+    [pscustomobject]@{ Text = $text; Body = $fmt.Text; Truncated = $fmt.Truncated; Limit = $limit; Length = $text.Length }
+}
+
+# Optional header, emitted by tooling that can count reliably:
+#   <<<HBCD_CMD_START>>>
+#   LINES=12
+#   SHA256=<hex of the body, LF-normalised>   (optional)
+#   ---
+#   <body>
+#   <<<HBCD_CMD_END>>>
+# A packet without a header is still accepted (legacy), but a LINES header is
+# enforced when present. SHA256 is informational: an LLM cannot compute it
+# reliably, and it proves corruption only, not authenticity.
+function Test-ClipPacket {
+    param([Parameter(Mandatory=$true)][AllowEmptyString()][string]$Text)
+    $result = [pscustomobject]@{
+        Status        = 'NotAPacket'
+        Body          = ''
+        Lines         = 0
+        LinesExpected = $null
+        Hash          = ''
+        Checksum      = ''
+        ChecksumOk    = $null
+        Header        = @{}
+        Error         = ''
+    }
+    if ([string]::IsNullOrWhiteSpace($Text)) { $result.Error = 'empty clipboard'; return $result }
+    $t = $Text.Trim()
+    if (-not $t.StartsWith($StartTag)) { $result.Error = 'start sentinel missing'; return $result }
+    if (-not $t.EndsWith($EndTag)) {
+        $result.Status = 'Incomplete'
+        $result.Error = 'end sentinel missing (the paste was truncated)'
+        return $result
+    }
+    $body = $t.Substring($StartTag.Length, $t.Length - $StartTag.Length - $EndTag.Length)
+    $body = $body -replace '^\r?\n', ''
+    $body = $body.TrimEnd()
+    $bodyLines = @()
+    if ($body.Length -gt 0) { $bodyLines = @([regex]::Split($body, "\r\n|\n|\r")) }
+
+    $sep = -1
+    $scan = [Math]::Min($bodyLines.Count, 12)
+    for ($i = 0; $i -lt $scan; $i++) {
+        $line = $bodyLines[$i].Trim()
+        if ($line -eq '---') { $sep = $i; break }
+        if ($line -notmatch '^[A-Za-z][A-Za-z0-9_]*\s*=') { break }
+    }
+    if ($sep -ge 0) {
+        for ($i = 0; $i -lt $sep; $i++) {
+            $kv = $bodyLines[$i] -split '=', 2
+            if ($kv.Count -eq 2) { $result.Header[$kv[0].Trim().ToUpperInvariant()] = $kv[1].Trim() }
+        }
+        $cmdLines = @()
+        if ($bodyLines.Count -gt ($sep + 1)) { $cmdLines = @($bodyLines[($sep + 1)..($bodyLines.Count - 1)]) }
+    } else {
+        $cmdLines = @($bodyLines)
+    }
+
+    $result.Body = ($cmdLines -join "`n")
+    $result.Lines = $cmdLines.Count
+    $result.Hash = Get-StringHash $result.Body
+    if ($result.Header.ContainsKey('LINES')) {
+        $parsed = 0
+        if ([int]::TryParse([string]$result.Header['LINES'], [ref]$parsed)) { $result.LinesExpected = $parsed }
+        else { $result.Error = "LINES header is not an integer: '$($result.Header['LINES'])'" }
+    }
+    if ($result.Header.ContainsKey('SHA256')) {
+        $result.Checksum = ([string]$result.Header['SHA256']).ToUpperInvariant()
+        $result.ChecksumOk = ($result.Checksum -eq $result.Hash)
+    }
+
+    $ok = $true
+    if ($result.Error) { $ok = $false }
+    if ($null -ne $result.LinesExpected -and $result.LinesExpected -ne $result.Lines) {
+        $ok = $false
+        $result.Error = "Incomplete packet: LINES=$($result.LinesExpected) but the body has $($result.Lines) line(s)."
+    }
+    if ($null -ne $result.ChecksumOk -and -not $result.ChecksumOk) {
+        $ok = $false
+        $shortWant = if ($result.Checksum.Length -ge 8) { $result.Checksum.Substring(0, 8) } else { $result.Checksum }
+        $result.Error = "Incomplete packet: SHA256 mismatch (header $shortWant... vs body $($result.Hash.Substring(0, 8))...)."
+    }
+    if ($ok) {
+        try { $null = [scriptblock]::Create($result.Body) }
+        catch { $ok = $false; $result.Error = "Parse error: $($_.Exception.Message)" }
+    }
+    $result.Status = if ($ok) { 'Complete' } else { 'Incomplete' }
+    return $result
+}
+
+function Restore-ClipLast {
+    param([switch]$Packet, [switch]$Quiet)
+    $text = if ($Packet) { $global:ClipLastPacket } else { $global:ClipLastResponse }
+    if ([string]::IsNullOrEmpty($text)) {
+        Write-ClipStatus 'RESTORE: nothing captured yet in this session.' -Level Warn -Quiet:$Quiet
+        return
+    }
+    Set-ClipText -Text $text
+    $what = if ($Packet) { 'last packet' } else { 'last output' }
+    Write-ClipStatus ("RESTORE: {0} chars ({1}) copied back to the clipboard. Paste it into chat." -f $text.Length, $what) -Level Ok -Quiet:$Quiet
+}
+
 function Get-ClipHelp {
     $plat = if ($global:IsWinOS) { "Windows" } elseif ($global:IsLinOS) { "Linux" } else { "macOS" }
     @"
-STATUS: OK | PLATFORM: $plat | CLIPBOARD_BACKEND: $global:ClipBackend
+STATUS: OK | PLATFORM: $plat | CLIPBOARD_BACKEND: $global:ClipBackend | VERSION: $($global:ClipVersion)
+PACKET    : Test-ClipPacket -Text | Restore-ClipLast [-Packet] | Get-ClipTranscript [-StartLine -Count]
 DIAG      : Test-ClipClipboard | Get-ClipHelp
 INVENTORY : Get-ClipSystemInfo | Get-ClipOfflineWindows | Get-ClipDiskInfo | Get-ClipNetworkInfo | Get-ClipServiceInfo [-Name] | Get-ClipProcessInfo [-Top] [-Name] | Get-ClipEventLog [-LogName] [-Newest]
 FILEOPS   : Get-ClipFileInfo -Path | Read-ClipFile -Path [-StartLine -Count | -AsBase64 -Offset -MaxBytes] | Write-ClipFile -Path -Base64Content [-Append] | Patch-ClipFile -Path -StartLine -EndLine -ReplacementBase64 [-ExpectedSha256]
+OFFLINE   : Mount-ClipHive -Path [-Key] [-WhatIf] | Dismount-ClipHive [-Key] [-WhatIf] (Windows only)
 REGISTRY  : Get-ClipRegistry -Path [-Depth] | Set-ClipRegistry -Path -Name -Value [-Type] [-WhatIf] | Remove-ClipRegistry -Path [-Name] [-Recurse] [-WhatIf] (Windows only)
-STATE/LOG : Set-ClipVar -Key -Value | Get-ClipVar -Key | Get-ClipState | Clear-ClipState | Save-ClipOutput -Name -ScriptBlock | Get-ClipSaved -Name [-StartLine -Count] | Clear-ClipSaved
+STATE/LOG : Set-ClipVar -Key -Value | Get-ClipVar -Key | Get-ClipState | Clear-ClipState | Save-ClipOutput -Name -ScriptBlock | Get-ClipSaved -Name [-StartLine -Count] | Clear-ClipSaved | Get-ClipTranscript
+CHATBOX   : Set-ClipChatboxMaxLength -Chars N (0=off) | Get-ClipChatboxMaxLength  (sizes responses to the chat UI)
 SAFETY    : Request-ClipConfirm -ActionId -Summary | Assert-ClipConfirm -Token
-REPAIR    : Repair-ClipBoot [-Action Status|BcdBackup] | Invoke-ClipHealth -Mode SFC|DISM [-OfflineWindows] [-OfflineScratch]
+REPAIR    : Repair-ClipBoot [-Action Status|BcdBackup] [-Store <BCD path>] | Invoke-ClipHealth -Mode SFC|DISM [-OfflineWindows] [-OfflineScratch]
+PROTOCOL  : <<<HBCD_CMD_START>>> [LINES=n] [SHA256=...] [---] body <<<HBCD_CMD_END>>>  (header is optional; LINES is enforced when present)
 "@
 }
 
@@ -190,15 +515,18 @@ function Assert-ClipConfirm {
     if ($null -eq $global:ClipPendingConfirm) {
         throw "SAFETY BLOCK: No destructive action is currently staged. Call Request-ClipConfirm first."
     }
-    $expected = $global:ClipPendingConfirm.Token
-    $ageSec = ((Get-Date) - $global:ClipPendingConfirm.Created).TotalSeconds
-    $global:ClipPendingConfirm = $null
+    $pending = $global:ClipPendingConfirm
+    $expected = $pending.Token
+    $ageSec = ((Get-Date) - $pending.Created).TotalSeconds
     if ($ageSec -gt 600) {
+        $global:ClipPendingConfirm = $null
         throw "SAFETY BLOCK: Confirmation token expired (>10 min). Re-stage with Request-ClipConfirm."
     }
     if ($Token.Trim() -ne $expected) {
+        # Keep the staged action: a typo must not burn a valid token.
         throw "SAFETY BLOCK: Invalid confirmation token '$Token' (expected '$expected'). Action aborted."
     }
+    $global:ClipPendingConfirm = $null
     "STATUS: CONFIRMED | Executing authorized destructive action."
 }
 
@@ -222,7 +550,7 @@ function Clear-ClipState {
 }
 function Save-ClipOutput([string]$Name, [scriptblock]$ScriptBlock) {
     $raw = (& $ScriptBlock *>&1 | Out-String -Width 4096).TrimEnd()
-    $lines = $raw -split "\r?\n"
+    $lines = @($raw -split "\r?\n")
     if ($lines.Count -gt 5000) {
         $lines = $lines[0..4999] + @("... [CAPPED AT 5000 LINES IN MEMORY] ...")
     }
@@ -231,10 +559,12 @@ function Save-ClipOutput([string]$Name, [scriptblock]$ScriptBlock) {
 }
 function Get-ClipSaved([string]$Name, [int]$StartLine = 1, [int]$Count = 150) {
     if (-not $global:ClipSavedOutputs.ContainsKey($Name)) { Write-Error "No saved output named '$Name'"; return }
-    $lines = $global:ClipSavedOutputs[$Name]
-    $s = [Math]::Max(0, $StartLine - 1)
-    $e = [Math]::Min($lines.Count - 1, $s + $Count - 1)
-    "SAVED: '$Name' | LINES: $($s + 1)..$($e + 1) of $($lines.Count)"
+    $lines = @($global:ClipSavedOutputs[$Name])
+    $total = $lines.Count
+    if ($total -eq 0) { "SAVED: '$Name' | LINES: 0..0 of 0"; return }
+    $s = [Math]::Min([Math]::Max(0, $StartLine - 1), $total - 1)
+    $e = [Math]::Min($total - 1, $s + [Math]::Max(1, $Count) - 1)
+    "SAVED: '$Name' | LINES: $($s + 1)..$($e + 1) of $total"
     for ($i = $s; $i -le $e; $i++) { "{0,5}: {1}" -f ($i + 1), $lines[$i] }
 }
 function Clear-ClipSaved {
@@ -258,13 +588,18 @@ function Get-ClipSystemInfo {
         "CPU: $cpu | RAM_GB: $ramGB | SECURE_BOOT: $sb | UPTIME: $up"
         return
     }
+    Write-Progress -Activity "ClipMCP: system info" -Status "WMI: operating system" -PercentComplete 10
     $os  = try { Get-CimInstance Win32_OperatingSystem -ErrorAction Stop } catch { $null }
+    Write-Progress -Activity "ClipMCP: system info" -Status "WMI: computer system" -PercentComplete 30
     $cs  = try { Get-CimInstance Win32_ComputerSystem -ErrorAction Stop } catch { $null }
+    Write-Progress -Activity "ClipMCP: system info" -Status "WMI: processor" -PercentComplete 45
     $cpu = try { (Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Name } catch { "Unknown" }
-    $isPE = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT'
+    $isPE = try { Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT' } catch { $false }
+    Write-Progress -Activity "ClipMCP: system info" -Status "Secure Boot state" -PercentComplete 60
     $sb = try { if (Confirm-SecureBootUEFI) { "Enabled" } else { "Disabled" } } catch { "Legacy/Unknown" }
     $bl = "N/A"
     if (Get-Command manage-bde.exe -ErrorAction SilentlyContinue) {
+        Write-Progress -Activity "ClipMCP: system info" -Status "BitLocker status (slow)" -PercentComplete 75
         try {
             $blLines = manage-bde.exe -status 2>$null | Select-String "Conversion Status|Protection Status"
             if ($blLines) { $bl = ($blLines | ForEach-Object { $_.ToString().Trim() }) -join "; " }
@@ -274,6 +609,7 @@ function Get-ClipSystemInfo {
     $caption = if ($os) { "$($os.Caption) ($($os.Version) Build $($os.BuildNumber))" } else { [Environment]::OSVersion.VersionString }
     $arch = if ($os) { $os.OSArchitecture } else { $env:PROCESSOR_ARCHITECTURE }
     $boot = if ($os) { $os.LastBootUpTime } else { "Unknown" }
+    Write-Progress -Activity "ClipMCP: system info" -Completed
     "STATUS: OK | PLATFORM: Windows | CLIPBOARD: $global:ClipBackend | WINPE: $isPE | OS: $caption | ARCH: $arch"
     "CPU: $cpu | RAM_GB: $ramGB | SECURE_BOOT: $sb | LAST_BOOT: $boot"
     "BITLOCKER: $bl"
@@ -292,12 +628,26 @@ function Get-ClipOfflineWindows {
         else { "STATUS: OK | MATCHES: $($found.Count)"; $found }
         return
     }
-    $letters = [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady } | ForEach-Object { $_.Name.Substring(0, 2) }
+    $letters = @()
+    try {
+        $letters = @([System.IO.DriveInfo]::GetDrives() | Where-Object { try { $_.IsReady } catch { $false } } | ForEach-Object { $_.Name.Substring(0, 2) })
+    } catch {}
+    $i = 0
     foreach ($drv in $letters) {
-        if (Test-Path -LiteralPath "$drv\Windows\System32\config\SOFTWARE") { $found += "OS_CANDIDATE: $drv\Windows (Registry hive present)" }
-        if (Test-Path -LiteralPath "$drv\EFI\Microsoft\Boot\BCD") { $found += "EFI_BCD: $drv\EFI\Microsoft\Boot\BCD" }
-        if (Test-Path -LiteralPath "$drv\Boot\BCD") { $found += "LEGACY_BCD: $drv\Boot\BCD" }
+        $i++
+        Write-Progress -Activity "ClipMCP: offline Windows scan" -Status "$drv" -PercentComplete ([int](100 * $i / [Math]::Max(1, $letters.Count)))
+        $hive = "$drv\Windows\System32\config\SOFTWARE"
+        try { if ([System.IO.File]::Exists($hive)) { $found += "OS_CANDIDATE: $drv\Windows (Registry hive present)" } } catch {}
+        foreach ($bcd in @("$drv\EFI\Microsoft\Boot\BCD", "$drv\Boot\BCD")) {
+            try {
+                if ([System.IO.File]::Exists($bcd)) {
+                    $kind = if ($bcd -match '\\EFI\\') { 'EFI_BCD' } else { 'LEGACY_BCD' }
+                    $found += "${kind}: $bcd"
+                }
+            } catch {}
+        }
     }
+    Write-Progress -Activity "ClipMCP: offline Windows scan" -Completed
     if ($found.Count -eq 0) { "STATUS: NONE_FOUND | Checked drives: $($letters -join ', ')" }
     else { "STATUS: OK | MATCHES: $($found.Count) | DRIVES_SCANNED: $($letters -join ', ')"; $found }
 }
@@ -313,8 +663,11 @@ function Get-ClipDiskInfo {
         (df -hT -x tmpfs -x devtmpfs 2>&1 | Out-String -Width 4096).TrimEnd()
         return
     }
+    Write-Progress -Activity "ClipMCP: disk info" -Status "Get-Disk (slow)" -PercentComplete 20
     $disks = try { Get-Disk -ErrorAction Stop } catch { $null }
+    Write-Progress -Activity "ClipMCP: disk info" -Status "Get-Volume" -PercentComplete 70
     $vols  = try { Get-Volume -ErrorAction Stop | Where-Object { $_.DriveType -in 'Fixed','Removable' } } catch { $null }
+    Write-Progress -Activity "ClipMCP: disk info" -Completed
     if ($disks) {
         "STATUS: OK | SOURCE: StorageModule | DISKS: $($disks.Count) | VOLUMES: $($vols.Count)"
         "--- DISKS ---"
@@ -410,6 +763,126 @@ function Get-ClipEventLog([string]$LogName = "System", [int]$Newest = 30) {
 }
 
 # --- CROSS-PLATFORM FILEOPS HELPERS ---
+function Get-ClipFileEncoding {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $file = Get-Item -LiteralPath $Path -Force
+    $head = New-Object byte[] 0
+    $fs = [System.IO.File]::OpenRead($file.FullName)
+    try {
+        $take = [int][Math]::Min($fs.Length, 65536)
+        $head = New-Object byte[] $take
+        if ($take -gt 0) { $null = $fs.Read($head, 0, $take) }
+    } finally {
+        $fs.Dispose()
+    }
+
+    $enc = $null
+    $bom = 0
+    $name = 'UTF-8'
+    if ($head.Length -ge 4 -and $head[0] -eq 0xFF -and $head[1] -eq 0xFE -and $head[2] -eq 0x00 -and $head[3] -eq 0x00) {
+        $enc = New-Object System.Text.UTF32Encoding($false, $true); $bom = 4; $name = 'UTF-32LE'
+    } elseif ($head.Length -ge 4 -and $head[0] -eq 0x00 -and $head[1] -eq 0x00 -and $head[2] -eq 0xFE -and $head[3] -eq 0xFF) {
+        $enc = New-Object System.Text.UTF32Encoding($true, $true); $bom = 4; $name = 'UTF-32BE'
+    } elseif ($head.Length -ge 3 -and $head[0] -eq 0xEF -and $head[1] -eq 0xBB -and $head[2] -eq 0xBF) {
+        $enc = New-Object System.Text.UTF8Encoding($true, $true); $bom = 3; $name = 'UTF-8-BOM'
+    } elseif ($head.Length -ge 2 -and $head[0] -eq 0xFF -and $head[1] -eq 0xFE) {
+        $enc = New-Object System.Text.UnicodeEncoding($false, $true); $bom = 2; $name = 'UTF-16LE'
+    } elseif ($head.Length -ge 2 -and $head[0] -eq 0xFE -and $head[1] -eq 0xFF) {
+        $enc = New-Object System.Text.UnicodeEncoding($true, $true); $bom = 2; $name = 'UTF-16BE'
+    } else {
+        $hasNul = $false
+        for ($i = 0; $i -lt $head.Length; $i++) { if ($head[$i] -eq 0) { $hasNul = $true; break } }
+        if ($hasNul) {
+            # BOM-less UTF-16 looks like text with every other byte zero.
+            $evenZero = 0; $oddZero = 0
+            for ($i = 0; $i -lt $head.Length; $i++) {
+                if ($head[$i] -eq 0) { if (($i % 2) -eq 0) { $evenZero++ } else { $oddZero++ } }
+            }
+            $half = [Math]::Max(1, [int]($head.Length / 2))
+            if ($oddZero -gt ($half * 0.8) -and $evenZero -eq 0) {
+                $enc = New-Object System.Text.UnicodeEncoding($false, $false); $name = 'UTF-16LE (no BOM)'
+            } elseif ($evenZero -gt ($half * 0.8) -and $oddZero -eq 0) {
+                $enc = New-Object System.Text.UnicodeEncoding($true, $false); $name = 'UTF-16BE (no BOM)'
+            } else {
+                $name = 'Binary'
+            }
+        } else {
+            $strict = New-Object System.Text.UTF8Encoding($false, $true)
+            $probe = $head.Length
+            # If only a prefix was sampled, a multibyte character may be cut in
+            # half at the boundary; drop that incomplete tail before validating.
+            # For a whole small file, validate every byte (a lone 0xE9 is then a
+            # real invalid sequence, not a truncation artefact).
+            if ($file.Length -gt $head.Length -and $probe -gt 0) {
+                $i = $probe - 1
+                while ($i -ge 0 -and (($head[$i] -band 0xC0) -eq 0x80)) { $i-- }
+                if ($i -ge 0) {
+                    $lead = $head[$i]
+                    $need = if (($lead -band 0xE0) -eq 0xC0) { 1 } elseif (($lead -band 0xF0) -eq 0xE0) { 2 } elseif (($lead -band 0xF8) -eq 0xF0) { 3 } else { 0 }
+                    if ($need -gt ($probe - $i - 1)) { $probe = $i }
+                }
+            }
+            $utf8ok = $true
+            if ($probe -gt 0) {
+                try { $null = $strict.GetString($head, 0, $probe) } catch { $utf8ok = $false }
+            }
+            if ($utf8ok) {
+                $enc = New-Object System.Text.UTF8Encoding($false); $name = 'UTF-8'
+            } else {
+                # Printable-text ratio separates a Latin-1/ANSI file from a binary blob.
+                $textLike = 0
+                for ($i = 0; $i -lt $head.Length; $i++) {
+                    $b = $head[$i]
+                    if ($b -eq 9 -or $b -eq 10 -or $b -eq 13 -or ($b -ge 0x20 -and $b -le 0x7E) -or $b -ge 0xA0) { $textLike++ }
+                }
+                if ($head.Length -gt 0 -and (($textLike / $head.Length) -lt 0.85)) {
+                    $name = 'Binary'
+                } else {
+                    try { $enc = [System.Text.Encoding]::GetEncoding(0) }
+                    catch {
+                        try { $enc = [System.Text.Encoding]::GetEncoding(1252) }
+                        catch { $enc = New-Object System.Text.UTF8Encoding($false) }
+                    }
+                    if ($enc.CodePage -eq 65001) { $name = 'UTF-8' }
+                    elseif ($enc.CodePage -eq 1200) { $name = 'UTF-16LE' }
+                    else { $name = "ANSI-$($enc.CodePage)" }
+                }
+            }
+        }
+    }
+
+    [pscustomobject]@{
+        Path      = $file.FullName
+        Bytes     = $file.Length
+        Encoding  = $enc
+        CodePage  = if ($enc) { $enc.CodePage } else { 0 }
+        Name      = $name
+        BomLength = $bom
+        HasBom    = ($bom -gt 0)
+        IsBinary  = ($name -eq 'Binary')
+    }
+}
+
+function Get-ClipFileText {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $info = Get-ClipFileEncoding -Path $Path
+    if ($info.IsBinary) {
+        return [pscustomobject]@{ Info = $info; Text = $null; Lines = @(); Newline = "`r`n"; EndsWithNewline = $false }
+    }
+    $text = [System.IO.File]::ReadAllText($info.Path, $info.Encoding)
+    $newline = if ($text.Contains("`r`n")) { "`r`n" } elseif ($text.Contains("`n")) { "`n" } elseif ($text.Contains("`r")) { "`r" } else { "`r`n" }
+    $ends = $text.EndsWith("`n") -or $text.EndsWith("`r")
+    if ($text.Length -eq 0) {
+        $lines = @()
+    } else {
+        $lines = @([regex]::Split($text, "\r\n|\n|\r"))
+        if ($ends -and $lines.Count -gt 0 -and $lines[$lines.Count - 1] -eq '') {
+            if ($lines.Count -eq 1) { $lines = @() } else { $lines = @($lines[0..($lines.Count - 2)]) }
+        }
+    }
+    [pscustomobject]@{ Info = $info; Text = $text; Lines = $lines; Newline = $newline; EndsWithNewline = $ends }
+}
+
 function Get-ClipFileInfo([Parameter(Mandatory=$true)][string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { Write-Error "Not found: $Path"; return }
     $item = Get-Item -LiteralPath $Path -Force
@@ -419,9 +892,10 @@ function Get-ClipFileInfo([Parameter(Mandatory=$true)][string]$Path) {
         $children | Select-Object Mode, Length, LastWriteTime, Name | Format-Table -AutoSize | Out-String -Width 4096
         return
     }
+    $enc = Get-ClipFileEncoding -Path $item.FullName
     $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
     $chunks = [Math]::Max(1, [Math]::Ceiling($item.Length / 16384))
-    "STATUS: OK | FILE: $($item.FullName) | BYTES: $($item.Length) | BASE64_CHUNKS_16K: $chunks | MODIFIED: $($item.LastWriteTime.ToString('o')) | SHA256: $hash"
+    "STATUS: OK | FILE: $($item.FullName) | BYTES: $($item.Length) | BASE64_CHUNKS_16K: $chunks | ENCODING: $($enc.Name) | MODIFIED: $($item.LastWriteTime.ToString('o')) | SHA256: $hash"
 }
 
 function Read-ClipFile {
@@ -435,21 +909,21 @@ function Read-ClipFile {
     )
     if (-not (Test-Path -LiteralPath $Path)) { Write-Error "File not found: $Path"; return }
     $resolved = (Resolve-Path -LiteralPath $Path).Path
-    $hash = (Get-FileHash -LiteralPath $resolved -Algorithm SHA256).Hash
+
     if ($AsBase64) {
         $fs = [System.IO.File]::OpenRead($resolved)
         try {
             $totalBytes = $fs.Length
             if ($Offset -ge $totalBytes -and $totalBytes -gt 0) { Write-Error "Offset $Offset exceeds file length $totalBytes."; return }
             $null = $fs.Seek($Offset, [System.IO.SeekOrigin]::Begin)
-            $toRead = [int][Math]::Min($MaxBytes, $totalBytes - $Offset)
+            $toRead = [int][Math]::Min([Math]::Max(1, $MaxBytes), $totalBytes - $Offset)
             $buf = New-Object byte[] $toRead
             $read = $fs.Read($buf, 0, $toRead)
             $b64 = [Convert]::ToBase64String($buf, 0, $read)
             $nextOffset = $Offset + $read
             $eof = ($nextOffset -ge $totalBytes)
             $endByte = if ($read -gt 0) { $nextOffset - 1 } else { 0 }
-            "FILE: $resolved | OFFSET: $Offset..$endByte OF $totalBytes | EOF: $eof | SHA256: $hash"
+            "FILE: $resolved | OFFSET: $Offset..$endByte OF $totalBytes | EOF: $eof"
             "--- BASE64 START ---"
             $b64
             "--- BASE64 END ---"
@@ -458,15 +932,27 @@ function Read-ClipFile {
         }
         return
     }
-    $lines = [System.IO.File]::ReadAllLines($resolved)
-    $total = $lines.Count
-    $s = [Math]::Max(0, $StartLine - 1)
-    $e = [Math]::Min($total - 1, $s + $Count - 1)
-    "FILE: $resolved | LINES: $($s + 1)..$($e + 1) of $total | SHA256: $hash"
-    "--- CONTENT START ---"
-    if ($total -gt 0 -and $s -le $e) {
-        for ($i = $s; $i -le $e; $i++) { "{0,5}: {1}" -f ($i + 1), $lines[$i] }
+
+    $doc = Get-ClipFileText -Path $resolved
+    if ($doc.Info.IsBinary) {
+        "STATUS: BINARY | FILE: $resolved | BYTES: $($doc.Info.Bytes) | DETECTED: $($doc.Info.Name)"
+        "HINT: content was not rendered. Use -AsBase64 -Offset 0 -MaxBytes 16384 to retrieve it in chunks."
+        return
     }
+    $hash = (Get-FileHash -LiteralPath $resolved -Algorithm SHA256).Hash
+    $lines = $doc.Lines
+    $total = $lines.Count
+    if ($total -eq 0) {
+        "FILE: $resolved | LINES: 0..0 of 0 | ENC: $($doc.Info.Name) | SHA256: $hash"
+        "--- CONTENT START ---"
+        "--- CONTENT END ---"
+        return
+    }
+    $s = [Math]::Min([Math]::Max(0, $StartLine - 1), $total - 1)
+    $e = [Math]::Min($total - 1, $s + [Math]::Max(1, $Count) - 1)
+    "FILE: $resolved | LINES: $($s + 1)..$($e + 1) of $total | ENC: $($doc.Info.Name) | SHA256: $hash"
+    "--- CONTENT START ---"
+    for ($i = $s; $i -le $e; $i++) { "{0,5}: {1}" -f ($i + 1), $lines[$i] }
     "--- CONTENT END ---"
 }
 
@@ -477,7 +963,7 @@ function Write-ClipFile {
         [switch]$Append,
         [switch]$NoBackup
     )
-    if ((Test-Path -LiteralPath $Path) -and (-not $NoBackup) -and (-not $Append)) {
+    if ((Test-Path -LiteralPath $Path) -and (-not $NoBackup)) {
         $bak = "$Path.bak_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
         Copy-Item -LiteralPath $Path -Destination $bak -Force
         "Backup created: $bak"
@@ -503,7 +989,7 @@ function Patch-ClipFile {
         [Parameter(Mandatory=$true)][string]$Path,
         [Parameter(Mandatory=$true)][int]$StartLine,
         [Parameter(Mandatory=$true)][int]$EndLine,
-        [Parameter(Mandatory=$true)][string]$ReplacementBase64,
+        [Parameter(Mandatory=$true)][AllowEmptyString()][string]$ReplacementBase64,
         [string]$ExpectedSha256 = "",
         [switch]$NoBackup
     )
@@ -514,31 +1000,55 @@ function Patch-ClipFile {
         Write-Error "SHA256 mismatch! Expected $ExpectedSha256 but found $currentHash."
         return
     }
+    $doc = Get-ClipFileText -Path $resolved
+    if ($doc.Info.IsBinary) {
+        Write-Error "Refusing to patch '$resolved': detected $($doc.Info.Name) content. Use Write-ClipFile for binary data."
+        return
+    }
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+    if ($doc.Lines.Count -gt 0) { $lines.AddRange([string[]]$doc.Lines) }
+    if ($StartLine -lt 1 -or $EndLine -lt $StartLine -or $EndLine -gt $lines.Count) {
+        Write-Error "Invalid line range $StartLine..$EndLine (Total: $($lines.Count))."
+        return
+    }
     if (-not $NoBackup) {
         $bak = "$resolved.bak_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
         Copy-Item -LiteralPath $resolved -Destination $bak -Force
         "Backup created: $bak"
     }
-    $rawText = [System.IO.File]::ReadAllText($resolved)
-    $newline = if ($rawText.Contains("`r`n")) { "`r`n" } else { "`n" }
-    $lines = [System.Collections.Generic.List[string]]([System.IO.File]::ReadAllLines($resolved))
-    if ($StartLine -lt 1 -or $EndLine -lt $StartLine -or $EndLine -gt $lines.Count) {
-        Write-Error "Invalid line range $StartLine..$EndLine (Total: $($lines.Count))."
-        return
+    $repBytes = if ([string]::IsNullOrWhiteSpace($ReplacementBase64)) {
+        New-Object byte[] 0
+    } else {
+        try { [Convert]::FromBase64String($ReplacementBase64.Trim()) }
+        catch { Write-Error "ReplacementBase64 is not valid base64: $($_.Exception.Message)"; return }
     }
-    $repText = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($ReplacementBase64.Trim()))
-    $repLines = if ($repText -eq "") { @() } else { $repText -split "\r?\n" }
+    # The wire protocol carries replacement text as UTF-8; it is re-encoded into
+    # the file's own encoding on write.
+    $repText = [System.Text.Encoding]::UTF8.GetString($repBytes)
+    $repLines = @()
+    if ($repText.Length -gt 0) {
+        $repLines = @([regex]::Split($repText, "\r\n|\n|\r"))
+        if ($repText.EndsWith("`n") -or $repText.EndsWith("`r")) {
+            if ($repLines.Count -eq 1) { $repLines = @('') }
+            else { $repLines = @($repLines[0..($repLines.Count - 2)]) }
+        }
+    }
     $lines.RemoveRange($StartLine - 1, $EndLine - $StartLine + 1)
-    if ($repLines.Count -gt 0) {
-        $lines.InsertRange($StartLine - 1, [string[]]$repLines)
-    }
-    $finalText = ($lines -join $newline)
-    if ($rawText.EndsWith("`n") -and -not $finalText.EndsWith("`n")) {
-        $finalText += $newline
-    }
-    [System.IO.File]::WriteAllText($resolved, $finalText, (New-Object System.Text.UTF8Encoding($false)))
+    if ($repLines.Count -gt 0) { $lines.InsertRange($StartLine - 1, [string[]]$repLines) }
+    $finalText = ($lines -join $doc.Newline)
+    if ($doc.EndsWithNewline -and $lines.Count -gt 0) { $finalText += $doc.Newline }
+
+    # Re-apply the original BOM and encoding. This is the difference between a
+    # config file that still works and one the app silently rejects.
+    $preamble = $doc.Info.Encoding.GetPreamble()
+    $body = $doc.Info.Encoding.GetBytes($finalText)
+    $out = New-Object byte[] ($preamble.Length + $body.Length)
+    if ($preamble.Length -gt 0) { [Array]::Copy($preamble, 0, $out, 0, $preamble.Length) }
+    if ($body.Length -gt 0) { [Array]::Copy($body, 0, $out, $preamble.Length, $body.Length) }
+    [System.IO.File]::WriteAllBytes($resolved, $out)
+
     $newHash = (Get-FileHash -LiteralPath $resolved -Algorithm SHA256).Hash
-    "Patched lines $StartLine..$EndLine in $resolved (New total: $($lines.Count) lines) | SHA256: $newHash"
+    "Patched lines $StartLine..$EndLine in $resolved (New total: $($lines.Count) lines) | ENC: $($doc.Info.Name) | SHA256: $newHash"
 }
 
 # --- SAFE REGISTRY HELPERS (WINDOWS ONLY) ---
@@ -624,8 +1134,65 @@ function Remove-ClipRegistry {
     }
 }
 
+# Offline registry: load a hive from a mounted Windows install, edit it through
+# HKLM:\<Key>, then unload. This is the missing piece on WinPE: the live
+# Registry: drive shows the PE's own hives, not the broken install's.
+function Mount-ClipHive {
+    param(
+        [Parameter(Mandatory=$true)][string]$Path,
+        [string]$Key = 'HKLM\SNEAKER_OFF',
+        [switch]$WhatIf
+    )
+    if (-not $global:IsWinOS) { 'STATUS: UNSUPPORTED_ON_LINUX | Offline hive mounting is Windows-only.'; return }
+    $hiveFile = $null
+    if ([System.IO.File]::Exists($Path)) {
+        $hiveFile = (Resolve-Path -LiteralPath $Path).Path
+    } elseif ([System.IO.Directory]::Exists($Path)) {
+        $candidates = @(
+            (Join-Path $Path 'Windows\System32\config\SOFTWARE'),
+            (Join-Path $Path 'System32\config\SOFTWARE'),
+            (Join-Path $Path 'config\SOFTWARE')
+        )
+        foreach ($c in $candidates) {
+            if ([System.IO.File]::Exists($c)) { $hiveFile = $c; break }
+        }
+        if (-not $hiveFile) { $hiveFile = $candidates[0] }
+    } else {
+        Write-Error "Hive path not found: $Path"
+        return
+    }
+    if ($WhatIf) { "WHATIF: Would load hive '$hiveFile' at $Key"; return }
+    $out = & reg.exe load $Key $hiveFile 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-Error "reg load failed ($LASTEXITCODE): $($out -join ' ')"; return }
+    $global:ClipMountedHives[$Key] = $hiveFile
+    "STATUS: OK | LOADED: $Key <- $hiveFile"
+}
+
+function Dismount-ClipHive {
+    param(
+        [string]$Key = 'HKLM\SNEAKER_OFF',
+        [switch]$All,
+        [switch]$WhatIf
+    )
+    if (-not $global:IsWinOS) { 'STATUS: UNSUPPORTED_ON_LINUX | Offline hive mounting is Windows-only.'; return }
+    $keys = if ($All) { @($global:ClipMountedHives.Keys) } else { @($Key) }
+    if ($keys.Count -eq 0) { 'STATUS: NONE | No tracked hives to unload.'; return }
+    foreach ($k in $keys) {
+        if ($WhatIf) { "WHATIF: Would unload $k"; continue }
+        $out = & reg.exe unload $k 2>&1
+        if ($LASTEXITCODE -ne 0) { Write-Error "reg unload failed for $k ($LASTEXITCODE): $($out -join ' ')"; continue }
+        $global:ClipMountedHives.Remove($k) | Out-Null
+        "STATUS: OK | UNLOADED: $k"
+    }
+}
+
 # --- BOOT & INTEGRITY HELPERS ---
-function Repair-ClipBoot([ValidateSet("Status","BcdBackup")][string]$Action = "Status") {
+function Repair-ClipBoot {
+    param(
+        [ValidateSet("Status","BcdBackup")][string]$Action = "Status",
+        [string]$Store = "",
+        [string]$OfflineWindows = ""
+    )
     if ($global:IsLinOS) {
         "STATUS: OK | PLATFORM: Linux EFI/Boot Inspection"
         if (Get-Command efibootmgr -ErrorAction SilentlyContinue) {
@@ -636,16 +1203,25 @@ function Repair-ClipBoot([ValidateSet("Status","BcdBackup")][string]$Action = "S
         }
         return
     }
-    $isPE = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT'
+    if (-not $Store -and $OfflineWindows) {
+        $drive = Split-Path -Path $OfflineWindows -Qualifier
+        foreach ($c in @("$drive\EFI\Microsoft\Boot\BCD", "$drive\Boot\BCD")) {
+            if ([System.IO.File]::Exists($c)) { $Store = $c; break }
+        }
+        if (-not $Store) { Write-Error "No BCD found under $drive. Pass -Store explicitly."; return }
+    }
+    $storeArgs = if ($Store) { @('/store', $Store) } else { @() }
+    $isPE = try { Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT' } catch { $false }
     $tools = @("bcdedit.exe","bootrec.exe","bcdboot.exe","diskpart.exe") | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue }
-    "STATUS: OK | WINPE: $isPE | BOOT_TOOLS: $($tools -join ', ')"
+    $storeLabel = if ($Store) { $Store } else { '(current system)' }
+    "STATUS: OK | WINPE: $isPE | STORE: $storeLabel | BOOT_TOOLS: $($tools -join ', ')"
     if ($Action -eq "BcdBackup") {
         $bak = Join-Path ([System.IO.Path]::GetTempPath()) ("BCD_Backup_" + (Get-Date -Format 'yyyyMMdd_HHmmss'))
-        bcdedit.exe /export $bak 2>&1 | Out-String -Width 4096
+        bcdedit.exe @storeArgs /export $bak 2>&1 | Out-String -Width 4096
         "BCD exported to: $bak"
         return
     }
-    bcdedit.exe /enum all 2>&1 | Out-String -Width 4096
+    bcdedit.exe @storeArgs /enum all 2>&1 | Out-String -Width 4096
 }
 
 function Invoke-ClipHealth {
@@ -655,7 +1231,7 @@ function Invoke-ClipHealth {
         [string]$OfflineScratch = ""
     )
     if (-not $global:IsWinOS) { "STATUS: UNSUPPORTED_ON_LINUX | SFC/DISM are Windows-only."; return }
-    $isPE = Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT'
+    $isPE = try { Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\MiniNT' } catch { $false }
     if ($isPE -and (-not $OfflineWindows)) {
         Write-Error "Running in WinPE: specify -OfflineWindows (e.g. 'D:\Windows'). Run Get-ClipOfflineWindows to locate it."
         return
@@ -678,7 +1254,7 @@ function Invoke-ClipHealth {
     }
 }
 
-Write-Host "`n[ClipMCP] Listening on $global:ClipBackend clipboard (Cross-Platform Macros active - run Get-ClipHelp)..." -ForegroundColor Cyan
+Write-ClipStatus "`n[ClipMCP $($global:ClipVersion)] Listening on $global:ClipBackend clipboard (cross-platform macros active - run Get-ClipHelp)." -Level Info
 
 while ($true) {
     Start-Sleep -Milliseconds 500
@@ -686,51 +1262,101 @@ while ($true) {
         $clip = Get-ClipText
         if ([string]::IsNullOrWhiteSpace($clip)) { continue }
 
-        $hash = Get-StringHash $clip
-        if ($hash -eq $LastHash) { continue }
+        $rawHash = Get-StringHash $clip
+        if ($rawHash -eq $LastHash) { continue }
 
-        if ($clip.Trim().StartsWith($StartTag) -and $clip.Trim().EndsWith($EndTag)) {
-            $LastHash = $hash
-            $cmd = $clip.Trim() -replace "^$([regex]::Escape($StartTag))", "" -replace "$([regex]::Escape($EndTag))$", ""
-            $cmd = $cmd.Trim()
+        $pkt = Test-ClipPacket -Text $clip
+        if ($pkt.Status -eq 'NotAPacket') { continue }
+        $LastHash = $rawHash
 
-            Write-Host "`n[Executing Payload]" -ForegroundColor Yellow
-            Write-Host $cmd -ForegroundColor DarkGray
-
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $global:LASTEXITCODE = 0
-
-            $output = try {
-                Invoke-Expression $cmd *>&1 | Out-String -Width 4096
-            } catch {
-                $_ | Out-String -Width 4096
-            }
-            $sw.Stop()
-
-            $trimmedOut = $output.TrimEnd()
-            if ($trimmedOut.Length -gt $MaxOutputChars) {
-                $half = [int]($MaxOutputChars / 2)
-                $omitted = $trimmedOut.Length - $MaxOutputChars
-                $trimmedOut = $trimmedOut.Substring(0, $half) + "`n`n... [TRUNCATED $omitted CHARS - USE Read-ClipFile OR Get-ClipSaved FOR PAGINATION] ...`n`n" + $trimmedOut.Substring($trimmedOut.Length - $half)
-            }
-
-            $response = @"
-<<<HBCD_OUT_START>>>
-PWD: $(Get-Location)
-EXIT_CODE: $LASTEXITCODE
-DURATION_MS: $($sw.ElapsedMilliseconds)
----
-$trimmedOut
-<<<HBCD_OUT_END>>>
-"@
-            Set-ClipText -Text $response
-            $LastHash = Get-StringHash $response
-
-            [Console]::Write("`a")
-            Write-Host "[Done in $($sw.ElapsedMilliseconds)ms] Output copied to clipboard. Paste into chat." -ForegroundColor Green
+        if ($pkt.Status -eq 'Incomplete') {
+            Write-ClipStatus "`n[Incomplete packet] $($pkt.Error) NOT executed. Re-copy the full block." -Level Fail
+            Invoke-ClipSignal Incomplete
+            continue
         }
+
+        $global:ClipLastPacket = $clip
+        $preview = if ($pkt.Body.Length -gt 120) { $pkt.Body.Substring(0, 117) + '...' } else { $pkt.Body }
+        Write-ClipStatus "`n[1/3] Packet $($pkt.Hash.Substring(0,8)) | $($pkt.Lines) lines | $($pkt.Body.Length) chars" -Level Info
+        if ($global:ClipVerbose) { Write-Host $pkt.Body -ForegroundColor DarkGray }
+        elseif ($preview) { Write-Host "      $preview" -ForegroundColor DarkGray }
+
+        if ($pkt.Body.Trim() -eq 'STOP') {
+            $stopResponse = "<<<HBCD_OUT_START>>>`nSTATUS: STOPPED`nThe listener has exited. Paste the Phase-1 block again to restart it.`n<<<HBCD_OUT_END>>>"
+            Set-ClipText -Text $stopResponse
+            $global:ClipLastResponse = $stopResponse
+            $LastHash = Get-StringHash $stopResponse
+            Write-ClipStatus '[2/3] STOP received. Listener exiting; the clipboard holds the stop notice.' -Level Warn
+            Invoke-ClipSignal Done
+            break
+        }
+
+        Write-ClipStatus "[2/3] Running since $(Get-Date -Format 'HH:mm:ss')..." -Level Run
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $global:LASTEXITCODE = 0
+        $hadErrors = $false
+        $errCount = 0
+        $result = @()
+
+        # Parse before executing: a paste that lost a brace or a '$' fails here,
+        # with a message, instead of half-running.
+        $parseError = $null
+        try { $null = [scriptblock]::Create($pkt.Body) }
+        catch { $parseError = $_.Exception.Message }
+
+        if ($parseError) {
+            $hadErrors = $true
+            $errCount = 1
+            $result = @("PARSE ERROR (not executed): $parseError")
+        } else {
+            try {
+                $result = @(Invoke-Expression $pkt.Body *>&1)
+                $errCount = @($result | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }).Count
+                if ($errCount -gt 0) { $hadErrors = $true }
+            } catch {
+                $hadErrors = $true
+                $errCount = 1
+                $result = @($_)
+            }
+        }
+        $sw.Stop()
+
+        # ErrorRecord objects render with script context and can be huge; keep the
+        # message only so the packet stays within budget.
+        $result = @($result | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { "ERROR: $($_.Exception.Message)" }
+            else { $_ }
+        })
+        $output = $result | Out-String -Width 4096
+        if ($null -eq $output) { $output = '' }
+        $output = $output.TrimEnd()
+
+        $native = $LASTEXITCODE
+        $exitField = if ($null -eq $native) { '-' } else { "$native" }
+        $resp = New-ClipResponse -PacketHash $pkt.Hash.Substring(0,8) -Lines $pkt.Lines -Output $output -ErrorCount $errCount -NativeExit $exitField -DurationMs $sw.ElapsedMilliseconds
+        $response = $resp.Text
+        Set-ClipText -Text $response
+        $global:ClipLastResponse = $response
+        $LastHash = Get-StringHash $response
+
+        $transcript = Save-ClipTranscript -PacketHash $pkt.Hash.Substring(0,8) -Command $pkt.Body -Output $resp.Body -DurationMs $sw.ElapsedMilliseconds -HadErrors $hadErrors
+
+        $outcome = if ($resp.Truncated) { 'TRUNCATED' } else { 'copied' }
+        $errNote = if ($hadErrors) { " | ERRORS: $errCount (see packet)" } else { '' }
+        $level = if ($hadErrors) { 'Fail' } else { 'Ok' }
+        Write-ClipStatus ("[3/3] {0:N0} chars | {1}ms | {2}{3}" -f $response.Length, $sw.ElapsedMilliseconds, $outcome, $errNote) -Level $level
+        if ($hadErrors) {
+            ($resp.Body -split "`n" | Select-Object -First 8) | ForEach-Object { Write-Host "      $_" -ForegroundColor DarkRed }
+        }
+        if ($transcript) { Write-Host "      transcript: $transcript" -ForegroundColor DarkGray }
+        if ($resp.Truncated) { Invoke-ClipSignal Truncated }
+        elseif ($hadErrors) { Invoke-ClipSignal Fail }
+        else { Invoke-ClipSignal Done }
     } catch {
-        # Ignore transient clipboard lock errors
+        # Clipboard locks and similar transient host errors must not kill the loop.
+        if ($_.Exception.Message -notmatch 'clipboard|OpenClipboard|ExternalException') {
+            Write-ClipStatus "Listener error: $($_.Exception.Message)" -Level Fail
+        }
     }
 }
 ```

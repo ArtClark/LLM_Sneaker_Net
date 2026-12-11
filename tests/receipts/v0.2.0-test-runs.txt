@@ -1,0 +1,100 @@
+LLM Sneaker-Net v0.2.0 - recorded test runs
+Generated: 2026-12-11
+Host: Windows PowerShell 5.1.19041.7844 (Desktop), non-elevated
+Payload: first ```powershell fence in README.md
+Payload chars: 61315
+Payload SHA-256: FA9D322FDDD389D5E610ED3FD86E18772A24B99944E2084091C4997CEF824899
+README SHA-256: 365FA0DD56FA9710891CCAB16CFE56BE99B7885A21AA38C32AE689EFCC67D756
+
+------------------------------------------------------------------------
+1) Default suite
+   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1
+
+   98 checks: PASS 88  FAIL 0  XFAIL 0  XPASS 0  SPEC 0  XSPEC 0  SKIP 10
+   exit code: 0
+
+------------------------------------------------------------------------
+2) Strict suite (no known-bug/spec markers may remain)
+   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1 -StrictSpec
+
+   98 checks: PASS 88  FAIL 0  XFAIL 0  XPASS 0  SPEC 0  XSPEC 0  SKIP 10
+   exit code: 0
+
+------------------------------------------------------------------------
+3) Integration suite (one real listener packet, in-process mirror)
+   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1 -IncludeIntegration
+
+   [PASS ] Executes one complete packet and ignores the self-echo
+   98 checks: PASS 89  FAIL 0  XFAIL 0  XPASS 0  SPEC 0  XSPEC 0  SKIP 9
+   exit code: 0
+
+------------------------------------------------------------------------
+4) Slow + strict suite (inventory probes on this host)
+   powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-tests.ps1 -IncludeSlow -StrictSpec
+
+   98 checks: PASS 95  FAIL 0  XFAIL 0  XPASS 0  SPEC 0  XSPEC 0  SKIP 3
+   exit code: 0
+
+------------------------------------------------------------------------
+5) File-operation probes against the same payload
+   check-files.ps1
+
+   ANSI_READ: OK  FILE: ...\ansi.txt | LINES: 1..2 of 2 | ENC: ANSI-1252 | SHA256: 5274...
+   BOM_PRESERVED: True (EF BB BF)
+   UTF16_PRESERVED: True (FF FE)
+   ANSI_ENCODING_KEPT: OK
+   APPEND_BACKUP: 1 content=AB
+   EMPTY_REPLACE: one|three|
+   NL_REPLACE_LINES: 3
+   BINARY: OK
+   HIVE_WHATIF: WHATIF: Would load hive '...\dummy.hive' at HKLM\SNEAKER_OFF
+   DISMOUNT_WHATIF: WHATIF: Would unload HKLM\SNEAKER_OFF
+   SAVED_CLAMP: SAVED: 'one' | LINES: 1..1 of 1
+   RESTORE_EMPTY: RESTORE: nothing captured yet in this session.
+   SHA_OK: Complete
+   SHA_BAD: Incomplete
+   PARSE_BAD: Incomplete | Parse error: ... Unexpected token '{' ...
+
+------------------------------------------------------------------------
+6) Listener probes against the same payload
+   check-listener.ps1
+
+   WRITTEN_COUNT: 5
+   - complete packet: output copied, ERRORS: 0, TRUNCATED: False
+   - error packet: ERRORS: 1, body contains "ERROR: boom"
+   - no-output packet: ERRORS: 0, TRUNCATED: False
+   - 30000-char packet: TRUNCATED: True with the truncation marker
+   - response header advertises CHATBOX_MAX and OUTPUT_LIMIT
+   - incomplete packet: refused, no execution
+   - STOP packet: STATUS: STOPPED, loop exits
+
+------------------------------------------------------------------------
+7) README example validation
+   check-example.ps1
+
+   EXAMPLE:
+   <<<HBCD_CMD_START>>>
+      LINES=2
+      ---
+      # comments count as body lines too
+      Get-ClipSystemInfo
+      <<<HBCD_CMD_END>>>
+
+   STATUS=Complete LINES=2 EXPECTED=2 ERROR=
+
+------------------------------------------------------------------------
+Notes
+- The default run does not touch the real clipboard and does not run
+  SFC/DISM, bcdedit, or offline hive load/unload.
+- Offline hive/BCD paths are checked by parameter presence and -WhatIf only;
+  a real target and elevation are required for the live checks.
+- The real Windows/WinPE clipboard backend, console beeps/title, offline
+  operations, SFC/DISM, and the real chat UI's input ceiling are covered by
+  tests/SMOKE-TEST.md (T10), not by this receipt.
+- The chatbox ceiling is exercised by the suite (declared, fits, cleared)
+  and by T10 against the actual chat UI.
+- Sections 5-7 are outputs from development probe scripts (check-files.ps1,
+  check-listener.ps1, check-example.ps1). Those scratch scripts are not
+  shipped in this repo. Their behaviours are covered by the automated suite
+  (file ops, packet parsing) or by the manual smoke test (listener status,
+  beeps, STOP, truncation).
